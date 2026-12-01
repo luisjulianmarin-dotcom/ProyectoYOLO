@@ -7,7 +7,7 @@ from streamlit_webrtc import RTCConfiguration, VideoProcessorBase, webrtc_stream
 from ultralytics import YOLO
 
 st.set_page_config(page_title="Proyecto Aprendizaje Automático", page_icon="📷", layout="wide")
-st.caption("Integrantes: Mayra Castañeda - Andres Torres - Julián Marin")
+st.caption("Integrantes: Mayra Castañeda - Andrés Tafurt - Julián Marin")
 
 st.title("Identificación de Objetos: Persona, Celular y Gorras")
 st.caption("El proyecto genera una alerta 🚨 cuando el bounding box de un celular se intersecta o se ubica dentro del bounding box de una persona.")
