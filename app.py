@@ -151,7 +151,6 @@ def build_event_signature(kind: str, person_box, item_box) -> tuple:
     """Genera una firma aproximada para distinguir alertas distintas y evitar contar el mismo cuadro repetido."""
     pcx, pcy = box_center(person_box)
     icx, icy = box_center(item_box)
-    # Cuantizamos centros en celdas de ~40 px para detectar si es un evento/posición distinta o una nueva persona/objeto
     return (
         kind,
         round(pcx / 40.0),
@@ -189,12 +188,11 @@ class YOLOAlertProcessor(VideoProcessorBase):
         self.active_cap_alerts = []
         self.counts = {"persona": 0, "celular": 0, "gorra": 0}
 
-        # Contadores acumulados de alertas distintas
         self.distinct_phone_alerts = 0
         self.distinct_cap_alerts = 0
         self.distinct_total_alerts = 0
         self._prev_active_signatures = set()
-        self.alert_history = []  # lista de dicts: hora, tipo, detalle
+        self.alert_history = []
 
     def reset_counters(self):
         with self._lock:
@@ -308,7 +306,6 @@ class YOLOAlertProcessor(VideoProcessorBase):
                         2,
                     )
 
-        # Banner superior en el video si hay alguna alerta activa
         banner_lines = []
         if current_phone_msgs:
             banner_lines.append(f"ALERTA: CELULAR EN PERSONA ({len(current_phone_msgs)})")
@@ -349,7 +346,6 @@ class YOLOAlertProcessor(VideoProcessorBase):
                     self.distinct_cap_alerts += 1
                 self.alert_history.append({"hora": now_str, "tipo": kind, "detalle": detail})
 
-            # Se conservan firmas activas; al desaparecer o cambiar de posición/tipo, podrá contarse una nueva alerta distinta
             self._prev_active_signatures = current_signatures
 
         return av.VideoFrame.from_ndarray(annotated, format="bgr24")
