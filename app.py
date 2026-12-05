@@ -438,11 +438,11 @@ def render_left_dashboard(active: bool, count: int, ext: dict):
     mensajes = []
     if active:
         mensajes.append(
-            f"🚨 **ALERTA CELULAR:** Celular interceptando persona ({count} coincidencia(s))."
+            f"🚨 **CELULAR + PERSONA:** {count} coincidencia(s)."
         )
     if ext["cap_active"]:
         mensajes.append(
-            f"🧢 **ALERTA GORRA:** Persona con gorra detectada ({ext['cap_matches']} coincidencia(s))."
+            f"🧢 **GORRA + PERSONA:** {ext['cap_matches']} coincidencia(s)."
         )
 
     if mensajes:
@@ -452,20 +452,20 @@ def render_left_dashboard(active: bool, count: int, ext: dict):
 
     with metrics_placeholder.container():
         row1_a, row1_b = st.columns(2)
-        row1_a.metric("Eventos Alerta Celular", st.session_state.cum_phone_events)
-        row1_b.metric("Eventos Alerta Gorra", st.session_state.cum_cap_events)
+        row1_a.metric("Alertas Celular", st.session_state.cum_phone_events)
+        row1_b.metric("Alertas Gorra", st.session_state.cum_cap_events)
         row2_a, row2_b = st.columns(2)
-        row2_a.metric("Celulares en Persona (actual)", count)
-        row2_b.metric("Gorras en Persona (actual)", ext["cap_matches"])
+        row2_a.metric("Celular / Persona", count)
+        row2_b.metric("Gorra / Persona", ext["cap_matches"])
 
     with history_placeholder.container():
         recent_items = list(reversed(st.session_state.persistent_history[-8:]))
         if recent_items:
-            with st.expander("📋 Últimos cambios de alerta", expanded=True):
+            with st.expander("📋 Últimas alertas", expanded=True):
                 for item in recent_items:
                     st.write(item)
         else:
-            st.caption("Aún no se registran cambios de alerta.")
+            st.caption("Sin alertas registradas.")
 
 
 if ctx.state.playing and ctx.video_processor:
@@ -491,7 +491,7 @@ if ctx.state.playing and ctx.video_processor:
         time.sleep(0.3)
 else:
     if not reset_clicked:
-        st.info("Haz clic en **START** en el panel de cámara para iniciar o continuar el monitoreo.")
+        st.info("Haz clic en **START** en la cámara para iniciar.")
     render_left_dashboard(
         active=False,
         count=0,
