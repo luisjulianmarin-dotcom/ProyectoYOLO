@@ -12,6 +12,18 @@ st.caption("Integrantes: Mayra Castañeda - Andrés Tafurt - Julián Marin")
 st.title("Identificación de Objetos: Persona, Celular y Gorras")
 st.caption("El proyecto genera una alerta 🚨 cuando el bounding box de un celular o una gorra se intersecta o se ubica dentro del bounding box de una persona.")
 
+# Contadores persistentes en sesión (no se borran al detener/reiniciar cámara o re-renderizar)
+if "persistent_phone_events" not in st.session_state:
+    st.session_state.persistent_phone_events = 0
+if "persistent_cap_events" not in st.session_state:
+    st.session_state.persistent_cap_events = 0
+if "persistent_last_signature" not in st.session_state:
+    st.session_state.persistent_last_signature = None
+if "persistent_history" not in st.session_state:
+    st.session_state.persistent_history = []
+if "persistent_last_alert_ts" not in st.session_state:
+    st.session_state.persistent_last_alert_ts = 0.0
+
 # Sidebar de configuración
 st.sidebar.header("Configuración del Modelo")
 model_path = st.sidebar.text_input("Ruta o nombre del modelo (.pt)", value="best.pt")
@@ -34,6 +46,15 @@ min_cap_overlap_ratio = st.sidebar.slider(
     value=5,
     step=5,
     help="Porcentaje del área de la gorra que debe intersectar con la persona (0% = cualquier intersección).",
+)
+
+camera_max_height = st.sidebar.slider(
+    "Altura máxima de cámara en pantalla (px)",
+    min_value=260,
+    max_value=620,
+    value=420,
+    step=20,
+    help="Ajusta el alto visual de la cámara para que quepa completa en pantalla sin hacer scroll.",
 )
 
 
@@ -112,6 +133,11 @@ class YOLOAlertProcessor(VideoProcessorBase):
         min_frac: float,
         c_ids=None,
         min_cap_frac: float = 0.05,
+        init_phone_events: int = 0,
+        init_cap_events: int = 0,
+        init_signature=None,
+        init_history=None,
+        init_last_ts: float = 0.0,
     ):
         self.model = yolo_model
         self.conf = conf
@@ -126,15 +152,15 @@ class YOLOAlertProcessor(VideoProcessorBase):
         self._lock = threading.Lock()
         self.alert_active = False
         self.alert_count = 0
-        self.last_alert_ts = 0.0
+        self.last_alert_ts = init_last_ts
 
-        # Estado adicional para gorras y conteo de cambios de alerta
+        # Estado adicional para gorras y conteo persistente de cambios de alerta
         self.cap_alert_active = False
         self.cap_matches_count = 0
-        self.phone_events_total = 0
-        self.cap_events_total = 0
-        self.last_signature = None
-        self.alert_history = []
+        self.phone_events_total = init_phone_events
+        self.cap_events_total = init_cap_events
+        self.last_signature = init_signature
+        self.alert_history = list(init_history) if init_history else []
 
     def get_alert_state(self):
         with self._lock:
@@ -149,8 +175,9 @@ class YOLOAlertProcessor(VideoProcessorBase):
                 "cap_matches": self.cap_matches_count,
                 "phone_events_total": self.phone_events_total,
                 "cap_events_total": self.cap_events_total,
+                "last_signature": self.last_signature,
                 "last_alert_ts": self.last_alert_ts,
-                "history": list(reversed(self.alert_history[-8:])),
+                "history": list(self.alert_history),
             }
 
     def reset_counters(self):
@@ -159,6 +186,7 @@ class YOLOAlertProcessor(VideoProcessorBase):
             self.cap_events_total = 0
             self.last_signature = None
             self.alert_history = []
+            self.last_alert_ts = 0.0
 
     def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
@@ -280,9 +308,21 @@ class YOLOAlertProcessor(VideoProcessorBase):
         return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
 
-alert_placeholder = st.empty()
-metrics_placeholder = st.empty()
-history_placeholder = st.empty()
+# Estilo para que la cámara quepa en pantalla sin desbordarse
+st.markdown(
+    f"""
+    <style>
+        div[data-testid="stwebrtc"] video {{
+            max-height: {camera_max_height}px;
+            width: 100%;
+            object-fit: contain;
+            border-radius: 10px;
+            background-color: #111827;
+        }}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 with st.sidebar:
     st.divider()
@@ -293,26 +333,89 @@ rtc_configuration = RTCConfiguration(
     {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
 )
 
-ctx = webrtc_streamer(
-    key="yolo-person-phone-alert",
-    rtc_configuration=rtc_configuration,
-    video_processor_factory=lambda: YOLOAlertProcessor(
-        yolo_model=model,
-        conf=conf_threshold,
-        imgsz=img_size,
-        p_ids=person_ids,
-        ph_ids=phone_ids,
-        f_ids=target_ids if target_ids else None,
-        min_frac=min_overlap_ratio / 100.0,
-        c_ids=cap_ids,
-        min_cap_frac=min_cap_overlap_ratio / 100.0,
-    ),
-    media_stream_constraints={"video": True, "audio": False},
-    async_processing=True,
-)
+init_phone_ev = st.session_state.persistent_phone_events
+init_cap_ev = st.session_state.persistent_cap_events
+init_sig = st.session_state.persistent_last_signature
+init_hist = st.session_state.persistent_history
+init_ts = st.session_state.persistent_last_alert_ts
 
-if reset_clicked and ctx.video_processor and hasattr(ctx.video_processor, "reset_counters"):
-    ctx.video_processor.reset_counters()
+# Panel principal: contadores a la izquierda y cámara compacta a la derecha
+left_panel, right_panel = st.columns([1.2, 2.3], gap="medium")
+
+with left_panel:
+    st.subheader("📊 Contadores de Alertas")
+    alert_placeholder = st.empty()
+    metrics_placeholder = st.empty()
+    history_placeholder = st.empty()
+
+with right_panel:
+    st.subheader("🎥 Cámara en Tiempo Real")
+    ctx = webrtc_streamer(
+        key="yolo-person-phone-alert",
+        rtc_configuration=rtc_configuration,
+        video_processor_factory=lambda: YOLOAlertProcessor(
+            yolo_model=model,
+            conf=conf_threshold,
+            imgsz=img_size,
+            p_ids=person_ids,
+            ph_ids=phone_ids,
+            f_ids=target_ids if target_ids else None,
+            min_frac=min_overlap_ratio / 100.0,
+            c_ids=cap_ids,
+            min_cap_frac=min_cap_overlap_ratio / 100.0,
+            init_phone_events=init_phone_ev,
+            init_cap_events=init_cap_ev,
+            init_signature=init_sig,
+            init_history=init_hist,
+            init_last_ts=init_ts,
+        ),
+        media_stream_constraints={"video": True, "audio": False},
+        async_processing=True,
+    )
+
+if reset_clicked:
+    st.session_state.persistent_phone_events = 0
+    st.session_state.persistent_cap_events = 0
+    st.session_state.persistent_last_signature = None
+    st.session_state.persistent_history = []
+    st.session_state.persistent_last_alert_ts = 0.0
+    if ctx.video_processor and hasattr(ctx.video_processor, "reset_counters"):
+        ctx.video_processor.reset_counters()
+
+
+def render_left_dashboard(active: bool, count: int, ext: dict):
+    mensajes = []
+    if active:
+        mensajes.append(
+            f"🚨 **ALERTA CELULAR:** Celular interceptando persona ({count} coincidencia(s))."
+        )
+    if ext["cap_active"]:
+        mensajes.append(
+            f"🧢 **ALERTA GORRA:** Persona con gorra detectada ({ext['cap_matches']} coincidencia(s))."
+        )
+
+    if mensajes:
+        alert_placeholder.error("  |  ".join(mensajes))
+    else:
+        alert_placeholder.success("✅ Sin alertas activas.")
+
+    with metrics_placeholder.container():
+        row1_a, row1_b = st.columns(2)
+        row1_a.metric("Eventos Alerta Celular", ext["phone_events_total"])
+        row1_b.metric("Eventos Alerta Gorra", ext["cap_events_total"])
+        row2_a, row2_b = st.columns(2)
+        row2_a.metric("Celulares en Persona (actual)", count)
+        row2_b.metric("Gorras en Persona (actual)", ext["cap_matches"])
+
+    with history_placeholder.container():
+        recent_items = list(reversed(ext["history"][-8:]))
+        if recent_items:
+            with st.expander("📋 Últimos cambios de alerta", expanded=True):
+                for item in recent_items:
+                    st.write(item)
+        else:
+            st.caption("Aún no se registran cambios de alerta.")
+
 
 if ctx.state.playing and ctx.video_processor:
     while ctx.state.playing:
@@ -325,46 +428,38 @@ if ctx.state.playing and ctx.video_processor:
                 "phone_matches": count,
                 "cap_active": False,
                 "cap_matches": 0,
-                "phone_events_total": 0,
-                "cap_events_total": 0,
-                "history": [],
+                "phone_events_total": st.session_state.persistent_phone_events,
+                "cap_events_total": st.session_state.persistent_cap_events,
+                "last_signature": st.session_state.persistent_last_signature,
+                "last_alert_ts": st.session_state.persistent_last_alert_ts,
+                "history": st.session_state.persistent_history,
             }
         )
 
-        mensajes = []
-        if active:
-            mensajes.append(
-                f"🚨 **ALERTA CELULAR:** Celular interceptando persona ({count} coincidencia(s))."
-            )
-        if ext["cap_active"]:
-            mensajes.append(
-                f"🧢 **ALERTA GORRA:** Persona con gorra detectada ({ext['cap_matches']} coincidencia(s))."
-            )
+        # Persistir en session_state para conservar contadores tras detener o reiniciar
+        st.session_state.persistent_phone_events = ext["phone_events_total"]
+        st.session_state.persistent_cap_events = ext["cap_events_total"]
+        st.session_state.persistent_last_signature = ext["last_signature"]
+        st.session_state.persistent_history = ext["history"]
+        st.session_state.persistent_last_alert_ts = ext["last_alert_ts"]
 
-        if mensajes:
-            alert_placeholder.error("  |  ".join(mensajes))
-        else:
-            alert_placeholder.success("✅ Sin alertas activas: no hay intersecciones de celular o gorra con persona.")
-
-        with metrics_placeholder.container():
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Eventos Alerta Celular", ext["phone_events_total"])
-            m2.metric("Eventos Alerta Gorra", ext["cap_events_total"])
-            m3.metric("Celulares en Persona (actual)", count)
-            m4.metric("Gorras en Persona (actual)", ext["cap_matches"])
-
-        with history_placeholder.container():
-            if ext["history"]:
-                with st.expander("📋 Últimos cambios de alerta registrados", expanded=True):
-                    for item in ext["history"]:
-                        st.write(item)
-
+        render_left_dashboard(active, count, ext)
         time.sleep(0.3)
 else:
-    alert_placeholder.info("Haz clic en **START** para iniciar la cámara y monitorear alertas.")
-    with metrics_placeholder.container():
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Eventos Alerta Celular", 0)
-        m2.metric("Eventos Alerta Gorra", 0)
-        m3.metric("Celulares en Persona (actual)", 0)
-        m4.metric("Gorras en Persona (actual)", 0)
+    if not reset_clicked:
+        st.info("Haz clic en **START** en el panel de cámara para iniciar o continuar el monitoreo.")
+    render_left_dashboard(
+        active=False,
+        count=0,
+        ext={
+            "phone_active": False,
+            "phone_matches": 0,
+            "cap_active": False,
+            "cap_matches": 0,
+            "phone_events_total": st.session_state.persistent_phone_events,
+            "cap_events_total": st.session_state.persistent_cap_events,
+            "last_signature": st.session_state.persistent_last_signature,
+            "last_alert_ts": st.session_state.persistent_last_alert_ts,
+            "history": st.session_state.persistent_history,
+        },
+    )
