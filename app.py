@@ -10,7 +10,7 @@ st.set_page_config(page_title="Proyecto Aprendizaje Automático", page_icon="�
 st.caption("Integrantes: Mayra Castañeda - Andrés Tafurt - Julián Marin")
 
 st.title("Identificación de Objetos: Persona, Celular y Gorras")
-st.caption("El proyecto genera una alerta 🚨 cuando el bounding box de un celular se intersecta o se ubica dentro del bounding box de una persona.")
+st.caption("El proyecto genera una alerta 🚨 cuando el bounding box de un celular o una gorra se intersecta o se ubica dentro del bounding box de una persona.")
 
 # Sidebar de configuración
 st.sidebar.header("Configuración del Modelo")
@@ -25,6 +25,15 @@ min_overlap_ratio = st.sidebar.slider(
     value=5,
     step=5,
     help="Porcentaje del área del celular que debe intersectar con la persona (0% = cualquier intersección).",
+)
+
+min_cap_overlap_ratio = st.sidebar.slider(
+    "Solapamiento mínimo de la gorra (%)",
+    min_value=0,
+    max_value=80,
+    value=5,
+    step=5,
+    help="Porcentaje del área de la gorra que debe intersectar con la persona (0% = cualquier intersección).",
 )
 
 
@@ -45,6 +54,7 @@ class_names = model.names  # dict {id: nombre}
 
 PERSON_KEYWORDS = ("person", "persona", "humano")
 PHONE_KEYWORDS = ("cell phone", "phone", "celular", "mobile", "telefono", "teléfono")
+CAP_KEYWORDS = ("cap", "hat", "gorra", "gorras")
 
 person_ids = [
     cid for cid, name in class_names.items()
@@ -54,7 +64,11 @@ phone_ids = [
     cid for cid, name in class_names.items()
     if any(k in str(name).strip().lower() for k in PHONE_KEYWORDS)
 ]
-target_ids = list(set(person_ids + phone_ids))
+cap_ids = [
+    cid for cid, name in class_names.items()
+    if any(k in str(name).strip().lower() for k in CAP_KEYWORDS)
+]
+target_ids = list(set(person_ids + phone_ids + cap_ids))
 
 
 def box_area(box):
@@ -87,23 +101,64 @@ def check_intersection(person_box, phone_box, min_phone_overlap_frac: float):
 
 
 class YOLOAlertProcessor(VideoProcessorBase):
-    def __init__(self, yolo_model, conf: float, imgsz: int, p_ids, ph_ids, f_ids, min_frac: float):
+    def __init__(
+        self,
+        yolo_model,
+        conf: float,
+        imgsz: int,
+        p_ids,
+        ph_ids,
+        f_ids,
+        min_frac: float,
+        c_ids=None,
+        min_cap_frac: float = 0.05,
+    ):
         self.model = yolo_model
         self.conf = conf
         self.imgsz = imgsz
         self.person_ids = set(p_ids)
         self.phone_ids = set(ph_ids)
+        self.cap_ids = set(c_ids) if c_ids else set()
         self.filter_ids = f_ids if f_ids else None
         self.min_frac = min_frac
+        self.min_cap_frac = min_cap_frac
 
         self._lock = threading.Lock()
         self.alert_active = False
         self.alert_count = 0
         self.last_alert_ts = 0.0
 
+        # Estado adicional para gorras y conteo de cambios de alerta
+        self.cap_alert_active = False
+        self.cap_matches_count = 0
+        self.phone_events_total = 0
+        self.cap_events_total = 0
+        self.last_signature = None
+        self.alert_history = []
+
     def get_alert_state(self):
         with self._lock:
             return self.alert_active, self.alert_count, self.last_alert_ts
+
+    def get_extended_state(self):
+        with self._lock:
+            return {
+                "phone_active": self.alert_active,
+                "phone_matches": self.alert_count,
+                "cap_active": self.cap_alert_active,
+                "cap_matches": self.cap_matches_count,
+                "phone_events_total": self.phone_events_total,
+                "cap_events_total": self.cap_events_total,
+                "last_alert_ts": self.last_alert_ts,
+                "history": list(reversed(self.alert_history[-8:])),
+            }
+
+    def reset_counters(self):
+        with self._lock:
+            self.phone_events_total = 0
+            self.cap_events_total = 0
+            self.last_signature = None
+            self.alert_history = []
 
     def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
@@ -121,6 +176,7 @@ class YOLOAlertProcessor(VideoProcessorBase):
 
         person_boxes = []
         phone_boxes = []
+        cap_boxes = []
 
         if res.boxes is not None and len(res.boxes) > 0:
             xyxy_list = res.boxes.xyxy.cpu().numpy()
@@ -131,6 +187,8 @@ class YOLOAlertProcessor(VideoProcessorBase):
                     person_boxes.append(box.tolist())
                 if cid in self.phone_ids:
                     phone_boxes.append(box.tolist())
+                if cid in self.cap_ids:
+                    cap_boxes.append(box.tolist())
 
         pairs_matched = 0
         for p_box in person_boxes:
@@ -144,22 +202,74 @@ class YOLOAlertProcessor(VideoProcessorBase):
                     px1, py1, px2, py2 = map(int, ph_box)
                     cv2.rectangle(annotated, (px1, py1), (px2, py2), (0, 0, 255), 2)
 
+        cap_pairs_matched = 0
+        for p_box in person_boxes:
+            for c_box in cap_boxes:
+                cap_matched, cap_inter = check_intersection(p_box, c_box, self.min_cap_frac)
+                if cap_matched:
+                    cap_pairs_matched += 1
+                    if cap_inter is not None:
+                        cx1, cy1, cx2, cy2 = map(int, cap_inter)
+                        cv2.rectangle(annotated, (cx1, cy1), (cx2, cy2), (0, 165, 255), 2)
+                    bx1, by1, bx2, by2 = map(int, c_box)
+                    cv2.rectangle(annotated, (bx1, by1), (bx2, by2), (0, 165, 255), 2)
+
         is_alert = pairs_matched > 0
+        is_cap_alert = cap_pairs_matched > 0
         now = time.time()
+
+        # Firma de alerta: solo incrementa cuando el estado de alerta cambia a un escenario distinto
+        current_signature = (
+            ("celular", pairs_matched) if is_alert else None,
+            ("gorra", cap_pairs_matched) if is_cap_alert else None,
+        )
 
         with self._lock:
             self.alert_active = is_alert
             self.alert_count = pairs_matched
-            if is_alert:
+            self.cap_alert_active = is_cap_alert
+            self.cap_matches_count = cap_pairs_matched
+
+            if current_signature != self.last_signature:
+                hora_str = time.strftime("%H:%M:%S", time.localtime(now))
+                if is_alert and (self.last_signature is None or self.last_signature[0] != ("celular", pairs_matched)):
+                    self.phone_events_total += 1
+                    self.alert_history.append(
+                        f"[{hora_str}] 📱 Alerta Celular #{self.phone_events_total} ({pairs_matched} coincidencia/s)"
+                    )
+                if is_cap_alert and (self.last_signature is None or self.last_signature[1] != ("gorra", cap_pairs_matched)):
+                    self.cap_events_total += 1
+                    self.alert_history.append(
+                        f"[{hora_str}] 🧢 Alerta Gorra #{self.cap_events_total} ({cap_pairs_matched} coincidencia/s)"
+                    )
+                self.last_signature = current_signature
+
+            if is_alert or is_cap_alert:
                 self.last_alert_ts = now
 
+        banner_y = 10
         if is_alert:
             banner_text = f"ALERTA: CELULAR EN PERSONA ({pairs_matched} coincidencia/s)"
-            cv2.rectangle(annotated, (10, 10), (620, 52), (0, 0, 220), -1)
+            cv2.rectangle(annotated, (10, banner_y), (620, banner_y + 42), (0, 0, 220), -1)
             cv2.putText(
                 annotated,
                 banner_text,
-                (20, 38),
+                (20, banner_y + 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            banner_y += 50
+
+        if is_cap_alert:
+            cap_banner_text = f"ALERTA: PERSONA CON GORRA ({cap_pairs_matched} coincidencia/s)"
+            cv2.rectangle(annotated, (10, banner_y), (620, banner_y + 42), (0, 140, 255), -1)
+            cv2.putText(
+                annotated,
+                cap_banner_text,
+                (20, banner_y + 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.7,
                 (255, 255, 255),
@@ -171,6 +281,13 @@ class YOLOAlertProcessor(VideoProcessorBase):
 
 
 alert_placeholder = st.empty()
+metrics_placeholder = st.empty()
+history_placeholder = st.empty()
+
+with st.sidebar:
+    st.divider()
+    st.subheader("Control de Alertas")
+    reset_clicked = st.button("Reiniciar contadores de alertas", use_container_width=True)
 
 rtc_configuration = RTCConfiguration(
     {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
@@ -187,20 +304,67 @@ ctx = webrtc_streamer(
         ph_ids=phone_ids,
         f_ids=target_ids if target_ids else None,
         min_frac=min_overlap_ratio / 100.0,
+        c_ids=cap_ids,
+        min_cap_frac=min_cap_overlap_ratio / 100.0,
     ),
     media_stream_constraints={"video": True, "audio": False},
     async_processing=True,
 )
 
+if reset_clicked and ctx.video_processor and hasattr(ctx.video_processor, "reset_counters"):
+    ctx.video_processor.reset_counters()
+
 if ctx.state.playing and ctx.video_processor:
     while ctx.state.playing:
         active, count, last_ts = ctx.video_processor.get_alert_state()
+        ext = (
+            ctx.video_processor.get_extended_state()
+            if hasattr(ctx.video_processor, "get_extended_state")
+            else {
+                "phone_active": active,
+                "phone_matches": count,
+                "cap_active": False,
+                "cap_matches": 0,
+                "phone_events_total": 0,
+                "cap_events_total": 0,
+                "history": [],
+            }
+        )
+
+        mensajes = []
         if active:
-            alert_placeholder.error(
-                f"🚨 **ALERTA ACTIVA:** Se detectó un celular interceptando el bounding box de una persona ({count} coincidencia(s))."
+            mensajes.append(
+                f"🚨 **ALERTA CELULAR:** Celular interceptando persona ({count} coincidencia(s))."
             )
+        if ext["cap_active"]:
+            mensajes.append(
+                f"🧢 **ALERTA GORRA:** Persona con gorra detectada ({ext['cap_matches']} coincidencia(s))."
+            )
+
+        if mensajes:
+            alert_placeholder.error("  |  ".join(mensajes))
         else:
-            alert_placeholder.success("✅ Sin alertas: no hay intersección activa entre persona y celular.")
+            alert_placeholder.success("✅ Sin alertas activas: no hay intersecciones de celular o gorra con persona.")
+
+        with metrics_placeholder.container():
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Eventos Alerta Celular", ext["phone_events_total"])
+            m2.metric("Eventos Alerta Gorra", ext["cap_events_total"])
+            m3.metric("Celulares en Persona (actual)", count)
+            m4.metric("Gorras en Persona (actual)", ext["cap_matches"])
+
+        with history_placeholder.container():
+            if ext["history"]:
+                with st.expander("📋 Últimos cambios de alerta registrados", expanded=True):
+                    for item in ext["history"]:
+                        st.write(item)
+
         time.sleep(0.3)
 else:
     alert_placeholder.info("Haz clic en **START** para iniciar la cámara y monitorear alertas.")
+    with metrics_placeholder.container():
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Eventos Alerta Celular", 0)
+        m2.metric("Eventos Alerta Gorra", 0)
+        m3.metric("Celulares en Persona (actual)", 0)
+        m4.metric("Gorras en Persona (actual)", 0)
