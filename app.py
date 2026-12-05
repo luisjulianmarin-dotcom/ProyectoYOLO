@@ -34,7 +34,7 @@ if "persistent_last_alert_ts" not in st.session_state:
 
 # Sidebar de configuración
 st.sidebar.header("Configuración del Modelo")
-model_path = st.sidebar.text_input("Ruta o nombre del modelo (.pt)", value="best.pt")
+model_path = "best.pt"
 conf_threshold = st.sidebar.slider("Umbral de confianza (conf)", 0.10, 0.95, 0.40, 0.05)
 img_size = st.sidebar.selectbox("Tamaño de inferencia (imgsz)", [320, 480, 640], index=1)
 
@@ -73,7 +73,6 @@ def load_model(path: str):
 
 try:
     model = load_model(model_path)
-    st.sidebar.success(f"Modelo cargado: {model_path}")
 except Exception as e:
     st.error(f"No se pudo cargar el modelo '{model_path}'. Verifica que el archivo exista en el repositorio.")
     st.exception(e)
