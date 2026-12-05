@@ -12,7 +12,15 @@ st.caption("Integrantes: Mayra Castañeda - Andrés Tafurt - Julián Marin")
 st.title("Identificación de Objetos: Persona, Celular y Gorras")
 st.caption("El proyecto genera una alerta 🚨 cuando el bounding box de un celular o una gorra se intersecta o se ubica dentro del bounding box de una persona.")
 
-# Contadores persistentes en sesión (no se borran al detener/reiniciar cámara o re-renderizar)
+# Contadores acumulados persistentes (solo se reinician con el botón de reinicio)
+if "cum_phone_events" not in st.session_state:
+    st.session_state.cum_phone_events = 0
+if "cum_cap_events" not in st.session_state:
+    st.session_state.cum_cap_events = 0
+if "seen_phone_events" not in st.session_state:
+    st.session_state.seen_phone_events = 0
+if "seen_cap_events" not in st.session_state:
+    st.session_state.seen_cap_events = 0
 if "persistent_phone_events" not in st.session_state:
     st.session_state.persistent_phone_events = 0
 if "persistent_cap_events" not in st.session_state:
@@ -308,6 +316,44 @@ class YOLOAlertProcessor(VideoProcessorBase):
         return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
 
+def sync_cumulative_counters(ext: dict):
+    """Suma únicamente los incrementos nuevos al contador acumulado sin borrar valores previos."""
+    proc_phone = int(ext.get("phone_events_total", 0))
+    proc_cap = int(ext.get("cap_events_total", 0))
+
+    if proc_phone < st.session_state.seen_phone_events:
+        # El procesador fue recreado: re-anclar punto de referencia sin perder lo acumulado
+        st.session_state.seen_phone_events = proc_phone
+    else:
+        delta_phone = proc_phone - st.session_state.seen_phone_events
+        if delta_phone > 0:
+            st.session_state.cum_phone_events += delta_phone
+            st.session_state.seen_phone_events = proc_phone
+
+    if proc_cap < st.session_state.seen_cap_events:
+        st.session_state.seen_cap_events = proc_cap
+    else:
+        delta_cap = proc_cap - st.session_state.seen_cap_events
+        if delta_cap > 0:
+            st.session_state.cum_cap_events += delta_cap
+            st.session_state.seen_cap_events = proc_cap
+
+    st.session_state.persistent_phone_events = st.session_state.cum_phone_events
+    st.session_state.persistent_cap_events = st.session_state.cum_cap_events
+
+    if ext.get("last_signature") is not None:
+        st.session_state.persistent_last_signature = ext["last_signature"]
+    if ext.get("last_alert_ts", 0.0) > st.session_state.persistent_last_alert_ts:
+        st.session_state.persistent_last_alert_ts = ext["last_alert_ts"]
+
+    # Fusionar historial nuevo sin perder registros anteriores
+    existing_set = set(st.session_state.persistent_history)
+    for entry in ext.get("history", []):
+        if entry not in existing_set:
+            st.session_state.persistent_history.append(entry)
+            existing_set.add(entry)
+
+
 # Estilo para que la cámara quepa en pantalla sin desbordarse
 st.markdown(
     f"""
@@ -333,8 +379,8 @@ rtc_configuration = RTCConfiguration(
     {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
 )
 
-init_phone_ev = st.session_state.persistent_phone_events
-init_cap_ev = st.session_state.persistent_cap_events
+init_phone_ev = st.session_state.cum_phone_events
+init_cap_ev = st.session_state.cum_cap_events
 init_sig = st.session_state.persistent_last_signature
 init_hist = st.session_state.persistent_history
 init_ts = st.session_state.persistent_last_alert_ts
@@ -374,6 +420,10 @@ with right_panel:
     )
 
 if reset_clicked:
+    st.session_state.cum_phone_events = 0
+    st.session_state.cum_cap_events = 0
+    st.session_state.seen_phone_events = 0
+    st.session_state.seen_cap_events = 0
     st.session_state.persistent_phone_events = 0
     st.session_state.persistent_cap_events = 0
     st.session_state.persistent_last_signature = None
@@ -384,6 +434,8 @@ if reset_clicked:
 
 
 def render_left_dashboard(active: bool, count: int, ext: dict):
+    sync_cumulative_counters(ext)
+
     mensajes = []
     if active:
         mensajes.append(
@@ -401,14 +453,14 @@ def render_left_dashboard(active: bool, count: int, ext: dict):
 
     with metrics_placeholder.container():
         row1_a, row1_b = st.columns(2)
-        row1_a.metric("Eventos Alerta Celular", ext["phone_events_total"])
-        row1_b.metric("Eventos Alerta Gorra", ext["cap_events_total"])
+        row1_a.metric("Eventos Alerta Celular", st.session_state.cum_phone_events)
+        row1_b.metric("Eventos Alerta Gorra", st.session_state.cum_cap_events)
         row2_a, row2_b = st.columns(2)
         row2_a.metric("Celulares en Persona (actual)", count)
         row2_b.metric("Gorras en Persona (actual)", ext["cap_matches"])
 
     with history_placeholder.container():
-        recent_items = list(reversed(ext["history"][-8:]))
+        recent_items = list(reversed(st.session_state.persistent_history[-8:]))
         if recent_items:
             with st.expander("📋 Últimos cambios de alerta", expanded=True):
                 for item in recent_items:
@@ -428,20 +480,13 @@ if ctx.state.playing and ctx.video_processor:
                 "phone_matches": count,
                 "cap_active": False,
                 "cap_matches": 0,
-                "phone_events_total": st.session_state.persistent_phone_events,
-                "cap_events_total": st.session_state.persistent_cap_events,
+                "phone_events_total": st.session_state.cum_phone_events,
+                "cap_events_total": st.session_state.cum_cap_events,
                 "last_signature": st.session_state.persistent_last_signature,
                 "last_alert_ts": st.session_state.persistent_last_alert_ts,
                 "history": st.session_state.persistent_history,
             }
         )
-
-        # Persistir en session_state para conservar contadores tras detener o reiniciar
-        st.session_state.persistent_phone_events = ext["phone_events_total"]
-        st.session_state.persistent_cap_events = ext["cap_events_total"]
-        st.session_state.persistent_last_signature = ext["last_signature"]
-        st.session_state.persistent_history = ext["history"]
-        st.session_state.persistent_last_alert_ts = ext["last_alert_ts"]
 
         render_left_dashboard(active, count, ext)
         time.sleep(0.3)
@@ -456,8 +501,8 @@ else:
             "phone_matches": 0,
             "cap_active": False,
             "cap_matches": 0,
-            "phone_events_total": st.session_state.persistent_phone_events,
-            "cap_events_total": st.session_state.persistent_cap_events,
+            "phone_events_total": st.session_state.cum_phone_events,
+            "cap_events_total": st.session_state.cum_cap_events,
             "last_signature": st.session_state.persistent_last_signature,
             "last_alert_ts": st.session_state.persistent_last_alert_ts,
             "history": st.session_state.persistent_history,
